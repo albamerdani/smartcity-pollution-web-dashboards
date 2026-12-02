@@ -1,41 +1,28 @@
+/* Staff authentication (JWT from /api/v1/auth/login/), adapted from the original store. */
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import { login as apiLogin, register as apiRegister } from '@/api/auth'
+import { api } from '@/api/endpoints'
 
 export const useAuthStore = defineStore('auth', () => {
   const accessToken = ref(localStorage.getItem('access_token'))
-  const refreshToken = ref(localStorage.getItem('refresh_token'))
-  const username = ref(localStorage.getItem('username'))
+  const user = ref(JSON.parse(localStorage.getItem('staff_user') || 'null'))
+  const isAuthenticated = computed(() => !!accessToken.value && !!user.value?.is_staff)
 
-  const isAuthenticated = computed(() => !!accessToken.value)
-
-  function setTokens({ access, refresh }) {
-    accessToken.value = access
-    refreshToken.value = refresh
-    localStorage.setItem('access_token', access)
-    localStorage.setItem('refresh_token', refresh)
-  }
-
-  async function login(credentials) {
-    const data = await apiLogin(credentials)
-    setTokens(data)
-    username.value = credentials.username
-    localStorage.setItem('username', credentials.username)
-  }
-
-  async function register(payload) {
-    await apiRegister(payload)
-    await login({ username: payload.username, password: payload.password })
+  async function login(username, password) {
+    const data = await api.login(username, password)
+    accessToken.value = data.access
+    user.value = data.user
+    localStorage.setItem('access_token', data.access)
+    localStorage.setItem('refresh_token', data.refresh)
+    localStorage.setItem('staff_user', JSON.stringify(data.user))
   }
 
   function logout() {
     accessToken.value = null
-    refreshToken.value = null
-    username.value = null
-    localStorage.removeItem('access_token')
-    localStorage.removeItem('refresh_token')
-    localStorage.removeItem('username')
+    user.value = null
+    ;['access_token', 'refresh_token', 'staff_user'].forEach((k) => localStorage.removeItem(k))
   }
 
-  return { accessToken, refreshToken, username, isAuthenticated, login, register, logout }
+  window.addEventListener('auth:expired', logout)
+  return { accessToken, user, isAuthenticated, login, logout }
 })

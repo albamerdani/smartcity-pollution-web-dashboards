@@ -1,0 +1,38 @@
+# ===================================================================
+# Display metadata for sensor nodes, keyed by node_name
+# (= NODE_NAME on the Raspberry Pi = smart_city_schema.nodes.node_name).
+#
+# Everything is optional. Nodes are discovered from the database; their
+# coordinates and city come from the location the Pi reports (LATITUDE /
+# LONGITUDE / CITY / LOCATION_NAME in the Pi .env, stored by the ingestion
+# service). Values here override the database for DISPLAY only:
+#   label, city (tirana | elbasan | korca), lat, lng, address,
+#   technology (rpi_api | lorawan), interval_seconds, public, active
+# Only set lat/lng here if a Pi cannot report its own position.
+# ===================================================================
+
+nodes:
+  elb_1:
+    label: { sq: Elbasan — Nyja 1, en: Elbasan — Node 1 }
+    city: elbasan
+    technology: rpi_api
+    interval_seconds: 300
+  elb_2:
+    label: { sq: Elbasan — Nyja 2, en: Elbasan — Node 2 }
+    city: elbasan
+    technology: rpi_api
+    interval_seconds: 300
+  korca_1:
+    label: { sq: Korçë — Nyja 1, en: Korça — Node 1 }
+    city: korca
+    technology: rpi_api
+    interval_seconds: 300
+  korca_2:
+    label: { sq: Korçë — Nyja 2, en: Korça — Node 2 }
+    city: korca
+    technology: rpi_api
+    interval_seconds: 300
+  # Future Tirana nodes, e.g.:
+  # tirana_1:
+  #   label: { sq: Tiranë — Nyja 1, en: Tirana — Node 1 }
+  #   city: tirana

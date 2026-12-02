@@ -1,0 +1,48 @@
+# ===================================================================
+# Real-time ML forecasting settings (used by the `forecast-worker`)
+# Model hyper-parameters live in model_config.yaml next to this file.
+# ===================================================================
+
+# Map a node name as stored in smart_city_schema.nodes to a sensor id the
+# active model was trained on. Needed while the active model is the bootstrap
+# model trained on the legacy network (LoRa EUIs / old Raspberry Pi names).
+# A model retrained from the database knows the real node names and
+# ignores these aliases automatically. Adjust to your real placement.
+node_aliases:
+  elb_1: raspberrypi_elb_nyja1
+  elb_2: raspberrypi_elb_nyja2
+  korca_1: raspberrypi_korce_1
+  korca_2: raspberrypi_Korca_Universiteti
+  tir_21dhjetori: A8404172C75D105A
+  tir_upt: A84041DA335D105B
+
+forecast:
+  # Hours of history loaded for every forecast run. The model needs 168 h of
+  # lags and checks 336 h of recent coverage, so keep this >= 15 days.
+  history_days: 21
+  # Scheduled run for all nodes (covers nodes that only post over HTTP).
+  schedule_minutes: 60
+  # A new reading (polled from the database) triggers a run at most this often (seconds)...
+  min_interval_seconds: 300
+  # ...and only after this quiet period, so a burst of readings and the
+  # matching HTTP insert are processed together.
+  debounce_seconds: 20
+  # ...but never wait longer than this after the first new reading.
+  max_wait_seconds: 90
+  # Always run when a node's newest reading enters a new hour.
+  run_on_new_hour: true
+  # Forecast runs older than this are deleted.
+  retention_days: 30
+
+training:
+  # Days of database history used by "Retrain from database".
+  history_days: 180
+  # Automatic weekly retrain (cron-like: weekday 0=Monday, hour local time).
+  # Set enabled: false to retrain only from the admin page.
+  auto_retrain:
+    enabled: false
+    weekday: 0
+    hour: 3
+  # Do not activate a retrained model automatically if fewer readings than
+  # this were available — keep the current model instead.
+  minimum_rows_for_activation: 2000

@@ -1,6 +1,80 @@
+# ===================================================================
+# Local demo override — run the web app WITHOUT the VM:
+#   * PostgreSQL 16 + TimescaleDB initialised with db/init/01_smart_city_schema.sql
+#     (the corrected schema of the ingestion repository)
+#   * demo history (real legacy readings shifted to "now", DEMO_MODE=true)
+#   * a simulator inserting a reading per node every SIMULATOR_INTERVAL s
+#
+#   cp .env.example .env
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up --build
+#   -> http://localhost:8080   (staff: DJANGO_SUPERUSER_* from .env)
+#
+# Simulated readings are written to the demo database (there is no ingestion
+# service locally); the forecast worker picks them up by polling, exactly as on
+# the VM, and pushes them to the live map (SSE).
+# ===================================================================
+x-local-env: &local-env
+  POSTGRES_HOST: db
+  POSTGRES_PORT: "5432"
+  DEMO_MODE: "true"
+  REDIS_URL: redis://redis:6379/0
+
 services:
-  api:
-    ports: ["127.0.0.1:8000:8000"]
-    command: ["python","manage.py","runserver","0.0.0.0:8000"]
-  web:
-    ports: ["127.0.0.1:8080:80"]
+  db:
+    image: timescale/timescaledb:latest-pg16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    ports:
+      - "127.0.0.1:${LOCALDB_PORT:-5433}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  backend:
+    environment:
+      <<: *local-env
+      RUN_MIGRATIONS: "true"
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  forecast-worker:
+    environment:
+      <<: *local-env
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # Locally the web port is published on 127.0.0.1 only.
+  frontend:
+    ports: !override
+      - "127.0.0.1:${APP_PORT:-8080}:80"
+
+  # Inserts a simulated reading for every node into the demo database.
+  simulator:
+    image: ${IMAGE_BACKEND:-smartcity/web-backend}:${IMAGE_TAG:-latest}
+    env_file: .env
+    environment:
+      <<: *local-env
+    command: ["python", "manage.py", "simulate_nodes", "--interval", "${SIMULATOR_INTERVAL:-60}"]
+    healthcheck:
+      disable: true
+    volumes:
+      - ./config:/app/config:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  pgdata:

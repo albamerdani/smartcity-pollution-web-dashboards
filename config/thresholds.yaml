@@ -1,0 +1,155 @@
+# ===================================================================
+# Parameters, units and colour bands (green / yellow / orange / red)
+# used for map zones, badges and dashboards.
+#
+# A value gets the level of the first band whose `max` it is below;
+# a band without `max` catches everything above.
+# ===================================================================
+
+levels:
+  green:  { rank: 0, color: "#22A65A", label: { sq: E mirë,       en: Good } }
+  yellow: { rank: 1, color: "#E8C031", label: { sq: E pranueshme, en: Fair } }
+  orange: { rank: 2, color: "#E8772E", label: { sq: E dobët,      en: Poor } }
+  red:    { rank: 3, color: "#D0342C", label: { sq: E keqe,       en: Bad } }
+  nodata: { rank: -1, color: "#9AA3A0", label: { sq: Pa të dhëna, en: No data } }
+
+parameters:
+  pm25:
+    column: pm25_ug_m3
+    label: { sq: PM2.5, en: PM2.5 }
+    long: { sq: Grimca të imëta PM2.5, en: Fine particulate matter PM2.5 }
+    unit: µg/m³
+    decimals: 1
+    icon: mdi:blur
+    color: "#E07E2E"
+    public: true
+    zones: true
+    # Based on the European Air Quality Index bands (good <10, fair/moderate
+    # 10–25, poor 25–50, very poor >50) and the WHO 24 h guideline of 15 µg/m³.
+    guideline: 15        # WHO 2021 24-hour guideline, used for exceedance charts
+    bands:
+      - { max: 10, level: green }
+      - { max: 25, level: yellow }
+      - { max: 50, level: orange }
+      - { level: red }
+  pm10:
+    column: pm10_ug_m3
+    label: { sq: PM10, en: PM10 }
+    long: { sq: Grimca PM10, en: Coarse particulate matter PM10 }
+    unit: µg/m³
+    decimals: 1
+    icon: mdi:blur-linear
+    color: "#C2843A"
+    public: true
+    zones: true
+    # EAQI: good <20, fair/moderate 20–50, poor 50–100, very poor >100 (WHO 24 h: 45).
+    guideline: 45
+    bands:
+      - { max: 20, level: green }
+      - { max: 50, level: yellow }
+      - { max: 100, level: orange }
+      - { level: red }
+  temperature:
+    column: temperature_c
+    label: { sq: Temperatura, en: Temperature }
+    long: { sq: Temperatura e ajrit, en: Air temperature }
+    unit: °C
+    decimals: 1
+    icon: mdi:thermometer
+    color: "#D0342C"
+    public: true
+    zones: true
+    # Thermal comfort / heat-and-cold stress bands.
+    level_labels:
+      green:  { sq: Komfort,      en: Comfortable }
+      yellow: { sq: E butë,       en: Mild stress }
+      orange: { sq: Stres termik, en: Heat / cold stress }
+      red:    { sq: Ekstreme,     en: Extreme }
+    bands:
+      - { max: -5, level: red }
+      - { max: 0,  level: orange }
+      - { max: 10, level: yellow }
+      - { max: 26, level: green }
+      - { max: 30, level: yellow }
+      - { max: 35, level: orange }
+      - { level: red }
+  humidity:
+    column: humidity_pct
+    label: { sq: Lagështia, en: Humidity }
+    long: { sq: Lagështia relative, en: Relative humidity }
+    unit: "%"
+    decimals: 0
+    icon: mdi:water-percent
+    color: "#4976F4"
+    public: true
+    zones: false
+    bands:
+      - { max: 20, level: orange }
+      - { max: 30, level: yellow }
+      - { max: 60, level: green }
+      - { max: 75, level: yellow }
+      - { level: orange }
+  pressure:
+    column: pressure_hpa
+    label: { sq: Presioni, en: Pressure }
+    long: { sq: Presioni atmosferik, en: Atmospheric pressure }
+    unit: hPa
+    decimals: 1
+    icon: mdi:gauge
+    color: "#1F8A4C"
+    public: true
+    zones: false
+    bands: [{ level: green }]
+  uv:
+    column: uv_index_estimate
+    raw_column: uv_raw
+    label: { sq: UV, en: UV }
+    long: { sq: Indeksi UV (vlerësim), en: UV index (estimate) }
+    unit: ""
+    decimals: 1
+    icon: mdi:weather-sunny
+    color: "#F79009"
+    public: true
+    zones: false
+    bands:
+      - { max: 3, level: green }
+      - { max: 6, level: yellow }
+      - { max: 8, level: orange }
+      - { level: red }
+  sound:
+    column: sound_index
+    raw_column: sound_raw
+    label: { sq: Zhurma, en: Noise }
+    long: { sq: Indeksi relativ i zhurmës (0–100), en: Relative noise index (0–100) }
+    unit: "/100"
+    decimals: 0
+    icon: mdi:volume-high
+    color: "#6D28D9"
+    public: true
+    zones: false
+    bands:
+      - { max: 35, level: green }
+      - { max: 55, level: yellow }
+      - { max: 75, level: orange }
+      - { level: red }
+  rain:
+    column: rain_raw
+    label: { sq: Shiu (raw), en: Rain (raw) }
+    long: { sq: Sensori i shiut (sinjal analog), en: Rain sensor (analogue signal) }
+    unit: raw
+    decimals: 0
+    icon: mdi:weather-rainy
+    color: "#38BDF8"
+    public: false
+    zones: false
+    bands: [{ level: green }]
+
+# PM2.5-based Air Quality Index shown on city cards (US EPA breakpoints, as in
+# the original front-end engine).
+aqi:
+  breakpoints:
+    - { pm_max: 12.0,  aqi_max: 50,  label: { sq: I mirë,     en: Good },      color: "#22A65A" }
+    - { pm_max: 35.4,  aqi_max: 100, label: { sq: I moderuar, en: Moderate },  color: "#E8C031" }
+    - { pm_max: 55.4,  aqi_max: 150, label: { sq: I ndjeshëm, en: Unhealthy for sensitive groups }, color: "#E8772E" }
+    - { pm_max: 150.4, aqi_max: 200, label: { sq: I dëmshëm,  en: Unhealthy }, color: "#D0342C" }
+    - { pm_max: 500.0, aqi_max: 500, label: { sq: Rrezik,     en: Hazardous }, color: "#6D28D9" }

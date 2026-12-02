@@ -1,80 +1,59 @@
 #!/usr/bin/env python3
-"""Generate a new 72-hour forecast from fresh sensor CSV data."""
+"""Generate a 72-hour forecast with the active (or a given) model version.
 
+  python scripts/predict.py --source db --output outputs/forecast.csv
+  python scripts/predict.py --source csv --input fresh_readings.csv
+"""
 from __future__ import annotations
 
 import argparse
-import os
-import sys
-import tempfile
+import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT))
+from _common import DEFAULT_ARTIFACTS, DEFAULT_CONFIG, REPO_ROOT, database_connection
 
-from src.data_io import xlsx_to_csv
-from src.modeling import load_verified_bundle, predict_from_loaded_bundle
-from src.preprocessing import prepare_data
+import yaml
+
+from smartcity_ml.data_io import write_csv_safe
+from smartcity_ml.db_source import load_measurements
+from smartcity_ml.preprocessing import load_config, load_sensor_csv
+from smartcity_ml.registry import ModelRegistry
+from smartcity_ml.service import forecast_network
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--input", required=True, help="Fresh CSV or XLSX observations")
-    parser.add_argument(
-        "--model",
-        default=str(PROJECT_ROOT / "artifacts" / "environmental_forecasting_model.joblib"),
-    )
-    parser.add_argument("--output", default=str(PROJECT_ROOT / "outputs" / "forecast_new_72h.csv"))
-    parser.add_argument(
-        "--eligibility-output",
-        default=str(PROJECT_ROOT / "outputs" / "eligibility_new.csv"),
-        help="Reason-coded eligibility output for every sensor-target pair",
-    )
+    parser.add_argument("--source", choices=["db", "csv"], default="db")
+    parser.add_argument("--input")
+    parser.add_argument("--days", type=int, default=21, help="History window for --source db")
+    parser.add_argument("--version", help="Model version (default: active)")
+    parser.add_argument("--aliases", default=str(REPO_ROOT / "config" / "ml" / "runtime.yaml"))
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG))
+    parser.add_argument("--artifacts-dir", default=str(DEFAULT_ARTIFACTS))
+    parser.add_argument("--output", default="outputs/forecast_72h.csv")
+    parser.add_argument("--eligibility-output", default="outputs/eligibility.csv")
     args = parser.parse_args()
 
-    input_path = Path(args.input).resolve()
-    model_path = Path(args.model).resolve()
-    output_path = Path(args.output).resolve()
-    eligibility_path = Path(args.eligibility_output).resolve()
-    if input_path.suffix.lower() not in {".csv", ".xlsx"}:
-        parser.error("--input must use the .csv or .xlsx extension")
-    if len({input_path, model_path, output_path, eligibility_path}) != 4:
-        parser.error("Input, model, forecast output, and eligibility output must be distinct paths")
-    if not input_path.is_file():
-        parser.error(f"Input file not found: {input_path}")
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    eligibility_path.parent.mkdir(parents=True, exist_ok=True)
-
-    bundle = load_verified_bundle(model_path)
-    with tempfile.NamedTemporaryFile(
-        prefix=".forecast-", suffix=".csv", dir=output_path.parent, delete=False
-    ) as forecast_handle, tempfile.NamedTemporaryFile(
-        prefix=".eligibility-", suffix=".csv", dir=eligibility_path.parent, delete=False
-    ) as eligibility_handle:
-        temporary_forecast = Path(forecast_handle.name)
-        temporary_eligibility = Path(eligibility_handle.name)
-    try:
-        if input_path.suffix.lower() == ".xlsx":
-            with tempfile.TemporaryDirectory(prefix="sensor-forecast-") as temp_dir:
-                csv_path = Path(temp_dir) / "sensor_readings.csv"
-                xlsx_to_csv(
-                    input_path,
-                    csv_path,
-                    expected_columns=int(bundle["config"]["data"]["expected_columns"]),
-                    expected_header=bundle["config"]["data"]["source_columns"],
-                )
-                prepared = prepare_data(csv_path, bundle["config"])
-        else:
-            prepared = prepare_data(input_path, bundle["config"])
-        forecast = predict_from_loaded_bundle(
-            bundle, prepared, temporary_forecast, temporary_eligibility
-        )
-        os.replace(temporary_eligibility, eligibility_path)
-        os.replace(temporary_forecast, output_path)
-    finally:
-        temporary_forecast.unlink(missing_ok=True)
-        temporary_eligibility.unlink(missing_ok=True)
-    print(f"Generated {len(forecast):,} forecast rows in {output_path}")
+    version, bundle = ModelRegistry(args.artifacts_dir).load(args.version)
+    config = bundle["config"]
+    if args.source == "csv":
+        if not args.input:
+            parser.error("--input is required for --source csv")
+        frame = load_sensor_csv(args.input, config)
+    else:
+        since = datetime.now(timezone.utc) - timedelta(days=args.days)
+        with database_connection() as conn:
+            frame = load_measurements(conn, config, since=since)
+    aliases = {}
+    if args.aliases and Path(args.aliases).is_file():
+        aliases = (yaml.safe_load(Path(args.aliases).read_text()) or {}).get("node_aliases") or {}
+    result = forecast_network(bundle, frame, aliases)
+    Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+    write_csv_safe(result.forecasts, args.output, index=False)
+    write_csv_safe(result.eligibility, args.eligibility_output, index=False)
+    print(json.dumps({"model_version": version, "origin": str(result.origin),
+                      "rows": len(result.forecasts), "aliases": result.aliases_used}, indent=2))
 
 
 if __name__ == "__main__":

@@ -1,164 +1,336 @@
-# SmartCity Environmental Web Dashboard
+# SmartCity Pollution — Web Application
 
-A **Python 3.12 / Django 6.1.3 / Django REST Framework** read-only public dashboard backend, **Vue 3** frontend (refactored from your uploaded project), **OpenStreetMap + Leaflet**, **PostgreSQL 16 + TimescaleDB**, **MQTT**, Redis and the uploaded `ml_forecast` project. **Albanian and English**. Django follows models / services / views / serializers / URLs separation (MVC-like Django MTV).
+Real-time, bilingual (Albanian / English) environmental dashboards, an
+OpenStreetMap map with coloured zones, and machine-learning forecasts for the
+sensor network in **Tirana, Elbasan and Korça**.
 
-## Architecture
+* **Backend:** Python 3.12, Django 6.1, Django REST Framework (ASGI/uvicorn)
+* **Frontend:** Vue 3 single-page app (refactored from the provided `frontend/`) talking to the REST API
+* **ML:** `ml_forecast/` — the provided gradient-boosting forecaster, refactored to read PostgreSQL
+* **Real time:** new rows in the database (written by the ingestion service) → forecast worker (polls every `LIVE_DB_POLL_SECONDS`) → Redis → Server-Sent Events → browser
+* **Data:** reads the PostgreSQL 16 + TimescaleDB database on the VM (`smart_city_schema`, written by the ingestion service)
 
-```text
-Raspberry Pi (existing read_sensors.py)
-  | POST existing ingestion API --> PostgreSQL 16 / TimescaleDB
-  | optional MQTT publish --------> Mosquitto -> listener -> Redis live cache
-                                                       |
-PostgreSQL -------------------> Django DRF API <-------+
-    |                                  |                 
-    +--> scheduled ML worker ----------+--> Redis forecasts
-                                       |
-Vue frontend <-- nginx /api proxy -----+ --> OpenStreetMap tiles
+This repository is one of **three**, deployed independently:
+
+| Repository | Runs on | Role |
+|---|---|---|
+| `smart-city-pollution-raspberrypi` | each Pi | reads sensors; POSTs every reading to the ingestion API (HTTP) |
+| `smartcity-pollution-ingestion` | VM (port 8000) | the **only writer** of `smart_city_schema` |
+| **`smartcity-web`** (this) | VM (port 8080) | dashboards, map, ML forecasts; **only reads** the database |
+
+```
+ Raspberry Pi ──HTTP POST :8000──▶ smartcity-pollution-ingestion ──▶ PostgreSQL 16 / TimescaleDB (VM)
+  (Tailscale)                                                              │ read-only (smartcity_web)
+                                                                           ▼
+                     forecast-worker ── polls new rows every 15 s ──▶ Redis pub/sub ──▶ SSE ──▶ browsers
+                     (ML on every new hour / reading)                    backend ◀── frontend (nginx) :8080
 ```
 
-**Important:** this web service does **not** replace or duplicate your Django ingestion service. It reads its PostgreSQL schema directly. The MQTT listener accepts JSON events into Redis for near-live display and refresh triggers; the historical database remains the authoritative measurement store. MQTT events **do not automatically write to TimescaleDB**, which requires the existing ingestion API. Real-time polling occurs every 30 seconds for the 'Now' view; model inference runs at a configurable cadence (default 300s), not on every event.
+All machines are in one **Tailscale** network. In this README and the
+`.env.example` files, **`100.64.12.34` is an example** of the VM's Tailscale IP —
+replace it with yours (`tailscale ip -4` on the VM).
 
-## Setup
+---
 
-1. Ensure the original ingestion service database and `smart_city_schema` exist. Verify `cities`, `locations`, `nodes`, `environmental_measurements` and that nodes have valid location/city foreign keys and coordinates.
-2. Copy `config/.env.example` to `.env`; set a strong `DJANGO_SECRET_KEY`, PostgreSQL host/credentials, `DJANGO_ALLOWED_HOSTS`, and domain-specific CORS origins.
-3. Run `docker compose up -d --build`.
-4. Run `docker compose exec api python manage.py migrate` to create **Django auth/admin/session tables in public only** (legacy TimescaleDB measurements remain unmanaged).
-5. Create staff user: `docker compose exec api python manage.py createsuperuser` and sign in using the public site's **Administrator login** button.
-6. Visit `http://localhost:8080` (public); `http://localhost:8080/api/docs/` (OpenAPI Swagger), `/django-admin/` through API port only if exposed directly.
+## 1. What is in the box
 
-Use local override if desired: `docker compose -f docker-compose.yml -f docker-compose.local.yml up -d --build`. The production Compose **does not publish the database or Redis**, but the web port is public by default.
+| Folder | Contents |
+|---|---|
+| `backend/` | Django project `smartcity_web` + apps (MVC below), Dockerfile, entrypoint |
+| `frontend/` | Vue 3 + Vite app, nginx Dockerfile |
+| `ml_forecast/` | ML package `smartcity_ml`, CLI scripts, bundled dataset, **model registry** (`artifacts/`) |
+| `config/` | **All configuration**: cities, time windows, colour thresholds, node display names, ML runtime, ML hyper-parameters, nginx |
+| `db/init/` | Corrected schema, used **only** by the local demo database |
+| `.github/workflows/ci-cd.yml` | test → build images → deploy to the VM |
+| `docker-compose.yml` | VM / production stack |
+| `docker-compose.local.yml` | Local demo: own database, demo history, reading simulator |
 
-### Existing PostgreSQL privileges
+The ingestion service and the Raspberry Pi code are **not** part of this
+repository any more; see their own repositories.
 
-Provision a dedicated PostgreSQL role. It requires `CONNECT` to the existing DB; `USAGE` on `smart_city_schema`; `SELECT` on `smart_city_schema.cities`, `locations`, `nodes`, and `environmental_measurements`; and privileges to create/manage Django's standard auth/admin tables in **public**. For stricter separation, use separate database credentials/roles and a Django auth database. The shipped project uses a single database role, so do not grant it writes to existing measurement tables.
+### MVC organisation (backend)
+
+| Role | Where |
+|---|---|
+| **Model** | `apps/monitoring/models.py` — read-only mirrors of `smart_city_schema` tables · `apps/forecasting/models.py` — `ForecastRun`, `ForecastPoint`, `TrainingJob` (schema `webapp`) |
+| **Business logic (services)** | `apps/monitoring/services/` (node registry, map state, zones, analytics, operations) · `apps/forecasting/services/` (ML bridge, forecast runs, training, worker) · `apps/realtime/services/` (Redis bus, live-event helpers) · `apps/core/services/` (YAML config, colour classification) |
+| **Controller** | `apps/*/api/views.py` (REST endpoints) and `apps/*/api/urls.py` |
+| **View** | the Vue SPA in `frontend/src/views/` (pages) and `frontend/src/components/` |
+
+---
+
+## 2. Features
+
+### Public (no login)
+* **Home** — animated hero, live KPIs, city cards with AQI rings, a live feed of incoming readings.
+* **Map** (`/map`) — OpenStreetMap with:
+  * **coloured zones** — green / yellow / orange / red — for **temperature, PM2.5 and PM10**, interpolated from each city's nodes;
+  * **time selector:** now, 1 hour ago, 3 h, 6 h, 12 h, 1 day, 2 days, 3 days, last week, last 2 weeks, last month;
+  * **at that moment** (snapshot) or **period average** (window) for every time;
+  * **measured** or **ML forecast**: for *now*, the forecast +1 h … +72 h; for a past time, what the model *had predicted* for it (compare with the measured layer);
+  * live markers that flash when a reading arrives (SSE), node side panel with all values and a 24 h chart.
+* **Dashboards** — per-city KPIs; **per-node** charts (one line/bar per node, two nodes per city): trend (24 h / 3 d / 7 d / 30 d), daily mean by node (30 days), daily cycle by hour (14 days); WHO exceedance heat-strip per city, table of all nodes.
+* **Forecast** — 72 h forecast per city or node with 80 % / 95 % intervals, 3-day outlook, best window of the next 24 h.
+* **Advice** — audience-specific health advice (from the original front-end) for the current AQI and the coming hours.
+* **About** — what is measured, how it works, OpenAPI link.
+
+### Staff (login: `/staff/login`)
+* **ML forecasts** — generate a forecast now (optionally with another model version), retrain from the database, activate model versions, held-out test metrics (MAE, RMSE, R², interval coverage), inspect any run per node/parameter with intervals, node eligibility and aliases.
+* **Node dashboard** — status, completeness, failed payloads, null rates, hourly counts (7 days), latest raw values, recent ingest events — per node.
+* **System status** — heartbeat of the forecast worker (database polling, forecast runs).
+* Django admin for user management at `/django-admin/`.
+
+Both languages are complete; the choice is remembered in the browser.
+
+---
+
+## 3. Deploy on the VM
+
+### 3.1 Order and prerequisites
+1. PostgreSQL 16 + TimescaleDB with `smart_city_schema`, **and the gateway fix**
+   `sql/fix-gateway-id.sql` from the ingestion repository applied (without it
+   the ingestion service cannot insert any reading).
+2. The **ingestion service** running (`curl http://100.64.12.34:8000/health/ready/` → `ok`).
+3. Docker Engine with Compose v2 on the VM, and Tailscale up.
+4. Then this application.
+
+### 3.2 Database access (once, as the postgres superuser)
 
 ```sql
-GRANT USAGE ON SCHEMA smart_city_schema TO smartcity_dashboard;
-GRANT SELECT ON smart_city_schema.cities, smart_city_schema.locations,
- smart_city_schema.nodes, smart_city_schema.environmental_measurements TO smartcity_dashboard;
+CREATE ROLE smartcity_web LOGIN PASSWORD 'change-me-db-password';
+GRANT CONNECT ON DATABASE smartcity TO smartcity_web;
+-- sensor data: read only (written by the ingestion service)
+GRANT USAGE ON SCHEMA smart_city_schema TO smartcity_web;
+GRANT SELECT ON ALL TABLES IN SCHEMA smart_city_schema TO smartcity_web;
+ALTER DEFAULT PRIVILEGES IN SCHEMA smart_city_schema GRANT SELECT ON TABLES TO smartcity_web;
+-- the application's own schema (auth, forecasts)
+CREATE SCHEMA webapp AUTHORIZATION smartcity_web;
 ```
 
-**Do not run migrations that create legacy schema tables**: their Django models are `managed=False`. User's original schema has an invalid `environmental_measurements(gateway_id)` index if that column is missing; repair the original schema separately before ingestion.
+`pg_hba.conf` must accept the Docker networks (e.g.
+`host smartcity smartcity_web 172.16.0.0/12 scram-sha-256`) — the same as for
+the ingestion service, which already connects through `host.docker.internal`.
 
-## Public API
-
-- `GET /api/health/`: DB readiness.
-- `GET /api/overview/`: recent reporting nodes.
-- `GET /api/map/?window=now&param=pm25`: most recent valid reading per node within the selected period.
-- `GET /api/trends/?window=week&param=pm25&city=Elbasan`: hourly averaged measured values.
-- `POST /api/login/` `{ "username": "admin", "password": "..." }`: staff-only JWT token pair.
-- `POST /api/login/refresh/`: JWT refresh.
-- `GET /api/forecasts/` or `POST /api/forecasts/` `{ "city":"Tirana", "horizon_hours":24 }`: staff-only model computation (bounded 1–72 hours).
-- `GET /api/schema/`, `/api/docs/`: OpenAPI schema/Swagger.
-
-Period codes: `month`, `2weeks`, `week`, `3days`, `2days`, `day`, `3hours`, `now` (20-minute freshness lookback). Parameters: `pm25`, `pm10`, `temperature`, `humidity`, `pressure`, `uv`, `noise`. Readings without selected parameter are not converted to zero. `now` can display MQTT-only measurements if that node has no DB measurement in the selected 20-minute window. The other periods are DB-only. For historical periods the map shows **the latest measurement inside that period**, not a time-machine snapshot at an exact past date.
-
-## Map zones and safety of interpretation
-
-The map uses OpenStreetMap tiles and Leaflet station circles of ~1.4 km. Green/yellow/orange/red encode **configurable illustrative** bands, not regulatory compliance zones, ground-truth spatial interpolation, AQI, or official WHO thresholds. Temperature breakpoints are `<10`, `10–25`, `25–32`, `>=32°C`; PM2.5 breakpoints are `<10`, `10–25`, `25–50`, `>=50 µg/m³`; PM10 breakpoints are `<20`, `20–50`, `50–100`, `>=100 µg/m³`. Actual station GPS locations come only from database coordinates or an MQTT payload; missing coordinates are not assigned fabricated station positions. Map includes reference city context centers for Tirana, Elbasan and Korça.
-
-## MQTT
-
-Topic default: `smartcity/nodes/+/measurements`. Publish the same JSON object produced by the extended Raspberry Pi payload, **including** `node_name` or `end_device_ids.dev_eui`, and `city` / `city_name` / city-recognizable `decoded_payload.place`. Example:
+### 3.3 Configure and start
 
 ```bash
-mosquitto_pub -h 127.0.0.1 -t smartcity/nodes/elb_1/measurements -m '{"node_name":"elb_1","city":"Elbasan","received_at":"2026-11-23T13:00:00Z","uplink_message":{"decoded_payload":{"pm25_ugm3":18.2,"temperature_c":16.4}}}'
+unzip smartcity-web.zip && cd smartcity-web
 ```
-
-Default broker permits anonymous MQTT but is **bound to loopback on the VM**, so remote Pis cannot connect. For distributed devices configure a private VPN endpoint, password ACLs and TLS on your own broker; update `MQTT_HOST`, ports, credentials and topic. Never expose anonymous MQTT to the Internet. If the device publishes only GPS and no canonical city field, configure its city field before use.
-
-## ML predictions
-
-Uploaded `ml_forecast/src`, `config`, `artifacts` and `scripts` are retained. `forecast_worker` loads history from TimescaleDB, adapts it to the model's **original 16-column** training schema, checks the model/manifest checksum and code fingerprint, and attempts verified inference. The original model expects known device IDs, enough data history, valid timestamps, and its original model dependencies; its supplied manifest code fingerprint did not validate against its supplied source tree in this environment. When the archived model cannot execute, a **separate adaptive HistGradientBoosting model** can train on recent valid hourly history, labelled `ml_adaptive`. Only when this also lacks sufficient history does the API return an explicitly labelled persistence baseline. The uploaded archived model currently fails its original source-code fingerprint check, so expect the adaptive model until an aligned artifact is retrained. Worker outputs are shared with the admin endpoint and optionally overlaid on the public map with the Observed/Predicted selector. The forecast option is only available when the scheduled worker has produced cached forecasts; it is never the same as historical observations. `ml_forecast` trained artifact dates from August 2026 and training data ends June 2026; assess distribution shift and retrain before relying on it operationally. Joblib artifacts are executable deserialization; use only trusted files and verify independent supply-chain signatures for production.
-
-## Directory layout
-
-- `backend/config/` settings, REST urls, WSGI
-- `backend/monitoring/models.py` unmanaged legacy models
-- `backend/monitoring/services/` SQL, forecast bridge, MQTT normalization
-- `backend/monitoring/views.py` + `serializers.py` DRF controllers and validation
-- `backend/monitoring/management/commands/` live MQTT and prediction worker
-- `frontend/` uploaded Vue/Leaflet design refactored to real data, bilingual pages
-- `ml_forecast/` uploaded model, config, source, scripts and signed-by-manifest hash (hash is **not** a signature)
-- `raspberry_pi/` earlier regenerated acquisition script and opt-in MQTT publish helper
-- `integrations/existing_ingestion_service/` preserved earlier Django ingestion service source (not started automatically)
-- `config/` MQTT + environment examples
-- `.github/workflows/deploy.yml` CI build and SSH/rsync Compose deployment
-
-## Testing / operations
 
 ```bash
-python -m compileall -q backend ml_forecast
-cd frontend && npm ci && npm run build
-# With installed backend requirements and a reachable DB:
-cd ../backend && python manage.py check && python manage.py test monitoring.tests
-# Container smoke checks:
-cd .. && docker compose logs -f api mqtt-listener forecast-worker
-curl -f http://localhost:8080/api/health/
+cp .env.example .env
 ```
 
-CI verifies frontend build, Python syntax and image build. GitHub secrets: `VM_HOST`, `VM_USER`, `VM_SSH_KEY`; production VM needs its own `/opt/smartcity-web/.env`, Docker Compose, SSH/rsync permissions and a Postgres route. Deployment updates source and runs `migrate`/`check`. Use a reverse proxy and HTTPS, firewall, secure MQTT broker, audited PostgreSQL role, backup and monitoring before public deployment.
+Edit `.env`:
 
-## Limits
+| Setting | Value |
+|---|---|
+| `DJANGO_SECRET_KEY`, `DJANGO_SUPERUSER_PASSWORD` | your secrets |
+| `DJANGO_ALLOWED_HOSTS`, `DJANGO_CSRF_TRUSTED_ORIGINS` | include your VM Tailscale IP / DNS name |
+| `POSTGRES_*` | database and the `smartcity_web` role |
+| `APP_BIND_ADDRESS` | `0.0.0.0` for a public site, or the Tailscale IP for tailnet-only |
 
-No real VM/TimescaleDB, Raspberry Pi MQTT feed or full Docker runtime was provided in this conversation, so they cannot be certified end-to-end here. The original frontend synthetic replay sources are retained as unused reference modules; the active boot path does not import them or fall back to fabricated observations. Live forecast accuracy requires representative ongoing data, data quality checks, and measured validation.
+```bash
+docker compose up -d --build
+```
 
-one MQTT broker on the VM, one shared PostgreSQL/TimescaleDB instance, three GitHub repositories, and separate Docker Compose deployments for ingestion and dashboard services. This keeps ownership clear, avoids duplicate database writes, and lets you evolve real-time analytics independently of sensor collection.
+Open `http://100.64.12.34:8080` (your IP, port `APP_PORT`). Staff console:
+`/staff/login` with `DJANGO_SUPERUSER_USERNAME` / `_PASSWORD`. API docs: `/api/docs/`.
 
-6. Final implementation checklist
-Implementation progress
+```bash
+curl http://localhost:8080/health/ready/
+```
 
-0 / 25 completed
+### 3.4 Ports
+| Port (VM) | Service | Bound to |
+|---|---|---|
+| `APP_PORT` (8080) | web app + API (nginx) | `APP_BIND_ADDRESS` |
+| 8000 | ingestion service (other repository) | its `API_BIND_ADDRESS` |
 
+For HTTPS put a reverse proxy (Caddy, nginx, Traefik) in front of `APP_PORT`
+and set `DJANGO_BEHIND_HTTPS_PROXY=true`.
 
+---
 
-Raspberry Pi repo
-0/6
-[ ] Move mqtt_publish_helper.py into the existing Pi repository
-[ ] Add MQTT settings to each node's .env
-[ ] Implement authenticated TLS publishing and reconnect behavior
-[ ] Publish the same event ID and payload through MQTT and HTTP
-[ ] Preserve existing SQLite buffering and HTTP ingestion
-[ ] Update Raspberry Pi GitHub Actions deployment
+## 4. Local demo (no VM needed)
 
+```bash
+cp .env.example .env
+```
 
-Ingestion service repo
-0/5
-[ ] Keep the ingestion API separate from the dashboard
-[ ] Verify city, location and node database relationships
-[ ] Persist actual GPS coordinates and timestamps
-[ ] Add event idempotency and missing-value handling
-[ ] Grant the dashboard read-only measurement permissions
+```bash
+docker compose -f docker-compose.yml -f docker-compose.local.yml up --build
+```
 
+Adds a TimescaleDB with the corrected schema (`db/init/`), **demo history**
+and a **simulator** that inserts one reading per node into the demo database
+every `SIMULATOR_INTERVAL` seconds (there is no ingestion service locally).
+Open <http://localhost:8080>. Ports are published on `127.0.0.1` only.
 
-Web dashboard repo
-0/9
-[ ] Remove raspberry_pi/ and integrations/existing_ingestion_service/
-[ ] Select one central MQTT broker and secure it
-[ ] Configure the dashboard MQTT listener to subscribe to that broker
-[ ] Prefer fresh MQTT readings over stale DB values in the Now view
-[ ] Integrate live MQTT data into ML forecasting inputs
-[ ] Implement event-triggered or debounced ML forecast refresh
-[ ] Separate historical snapshots from lookback-window queries
-[ ] Verify admin login, public dashboards and bilingual pages
-[ ] Update Docker Compose, .env and GitHub Actions
+The forecast worker picks the simulated readings up by polling the database,
+exactly as on the VM, and pushes them to the live map. Demo history comes from
+`seed_demo_data`: real readings of the legacy network (`ml_forecast/data`,
+Feb–Jun 2026) on six demo nodes, shifted to end one hour ago. It only runs with
+`DEMO_MODE=true`.
 
+Frontend development with hot reload (backend on port 8000):
 
-End-to-end validation
-0/5
-[ ] Verify sensor → ingestion API → TimescaleDB
-[ ] Verify sensor → MQTT → Redis → live dashboard
-[ ] Verify database + recent MQTT → ML forecast → frontend
-[ ] Check offline recovery, duplicates, stale events and reconnects
-[ ] Test all four deployed nodes and all three city views
+```bash
+cd frontend && npm install && npm run dev
+```
 
- Copy checklist
-7. Recommended deployment order
-Deploy and test the applications in this sequence:
-1. PostgreSQL and ingestion service — verify that environmental measurements are correctly persisted.
-2. MQTT broker — configure authentication, TLS and network access.
-3. Raspberry Pi nodes — enable MQTT publishing while retaining HTTP.
-4. Web dashboard — connect Django to PostgreSQL and its MQTT listener to the broker.
-5. ML forecasting service — integrate live inputs, retrain or validate models, and verify predictions.
-6. GitHub Actions — automate independent deployments after tests pass.
+---
+
+## 5. Live updates and the Raspberry Pis
+
+The Pis send every reading by **HTTP POST to the ingestion service** only; that
+service stores it in `smart_city_schema`. This application never talks to the
+Pis. Its `forecast-worker` polls the database every `LIVE_DB_POLL_SECONDS`
+(default 15 s) for rows it has not seen yet, then:
+* pushes each one to the browsers (Server-Sent Events: live markers, home feed,
+  dashboards refresh);
+* treats it as a forecast trigger (see section 6).
+
+So a reading appears on the map at most about `LIVE_DB_POLL_SECONDS` after the
+ingestion service stored it.
+
+---
+
+## 6. Machine learning (`ml_forecast/`)
+
+The provided package (HistGradientBoosting + seasonal/persistence baselines,
+recursive 72 h forecasts, time-aware validation, release gates, integrity-
+checked bundles) was refactored, keeping the algorithms:
+
+| Change | Why |
+|---|---|
+| `src/` → importable package `smartcity_ml` | used by Django and by the CLI |
+| `db_source.py` — reads `environmental_measurements` (+ nodes, locations) into the original 16-column layout, timestamps converted to Europe/Tirane | train and predict from the VM database instead of XLSX/CSV |
+| `registry.py` — versioned models in `artifacts/models/<version>/` + `active.json`, atomic activation | retrain without breaking the serving model; roll back from the staff page |
+| `service.py` — network forecast with **node aliases** and canonical parameter keys | the bundled model knows legacy IDs (`raspberrypi_korce_1`); the Pis report as `korca_1` |
+| a target with too little data is skipped instead of aborting training | e.g. pressure on a young network |
+| code identity now covers only the model maths (`smartcity_ml/*` core) | adapters can change without invalidating models |
+
+> **Important:** the `.joblib` in the uploaded ZIP **failed its own integrity
+> check** — the code had been edited after training, so its loader refused it.
+> A new **bootstrap model** was trained from the bundled
+> `sensor_hourly_clean.csv` with the refactored code
+> (`artifacts/models/20261125T233809Z-bootstrap`). Retrain from the database
+> (staff page → *Retrain from database*) once your nodes have a few weeks of history.
+
+**Performance.** The containers run the model with one math thread
+(`OMP_NUM_THREADS=1`): the recursive forecast calls the model thousands of times
+on single rows, and multi-threaded OpenMP made a 5 s run take ~10 minutes
+(measured, 587 s vs 4.8 s). Keep `OMP_NUM_THREADS=1` when running the CLI too.
+
+**Real time.** The `forecast-worker` re-forecasts the whole network (~5 s):
+* when a node's reading (polled from the database) enters a **new hour**,
+* at most every `min_interval_seconds` (300) after new readings, debounced 20 s,
+* on a schedule (`schedule_minutes`, 60) and on staff request.
+Settings: `config/ml/runtime.yaml`. Hyper-parameters: `config/ml/model_config.yaml`.
+
+A node gets a forecast once it has enough recent history (the model checks
+≥ 50 % coverage of the last 14 days); the staff page shows why a node is not
+eligible (`LOW_OBSERVED_COVERAGE`, `STALE`, `UNKNOWN_SENSOR`).
+UV and noise are forecast as raw ADC signals and only shown on staff pages.
+
+CLI (outside Docker):
+
+```bash
+python ml_forecast/scripts/train_model.py --source db --days 180
+```
+
+```bash
+python ml_forecast/scripts/predict.py --source db --output outputs/forecast.csv
+```
+
+---
+
+## 7. Configuration (`config/`)
+
+| File | Contents |
+|---|---|
+| `app.yaml` | cities (centre, zoom, zone radius, name spellings), node status rules, **time windows**, forecast horizons, OSM tile URL, zone cell size |
+| `thresholds.yaml` | parameters (labels SQ/EN, units, icons, colours) and **green/yellow/orange/red bands** — PM per European AQI, temperature per thermal comfort |
+| `nodes.yaml` | display names, coordinates and city per node name (DB values are used when absent) |
+| `ml/runtime.yaml` | node aliases, forecast schedule/debounce, retention, retraining |
+| `ml/model_config.yaml` | the ML model configuration (from the provided package) |
+| `nginx/default.conf.template` | reverse proxy (SSE-aware) |
+
+The folder is mounted read-only into the containers; YAML changes are picked
+up within seconds (restart the frontend after nginx changes).
+
+---
+
+## 8. CI/CD (GitHub Actions)
+
+`.github/workflows/ci-cd.yml`, on every push to `main`:
+1. **Tests** — PostgreSQL + TimescaleDB service, Django checks, OpenAPI validation, 28 backend tests (including a real ML forecast and the per-node dashboard endpoints).
+2. **Frontend build.**
+3. **Images** — `ghcr.io/<owner>/<repo>-backend` and `-frontend`, tagged `sha-<commit>` and `latest`.
+4. **Deploy** — joins Tailscale (optional, as in your Pi workflow), copies `docker-compose.yml` and `config/` to the VM, pulls the new images, `docker compose up -d`, waits for `/health/ready/`.
+
+Repository settings → Secrets: `VM_HOST`, `VM_USER`, `VM_SSH_KEY`, optional
+`VM_SSH_PORT`, `TAILSCALE_AUTHKEY`. Optional variable `VM_DEPLOY_DIR`
+(default `/opt/smartcity-web`). The VM keeps its own `.env` in that directory
+(created once from `.env.example`); the pipeline never overwrites it.
+
+---
+
+## 9. API
+
+OpenAPI 3 at `/api/schema/`, Swagger UI `/api/docs/`, ReDoc `/api/redoc/`.
+
+| Endpoint | |
+|---|---|
+| `GET /api/v1/config/` | cities, parameters, colour bands, time windows |
+| `GET /api/v1/overview/` | KPIs and city summaries |
+| `GET /api/v1/map/state/?when=1d&mode=window&source=measured` | nodes, cities and GeoJSON zones |
+| `GET /api/v1/map/state/?source=forecast&horizon=24` | forecast layer |
+| `GET /api/v1/timeseries/?city=tirana&param=pm25&period=7d` | bucketed series (city or `node=`) |
+| `GET /api/v1/timeseries/nodes/?param=pm25&period=24h` | one bucketed series per node (Dashboards trend) |
+| `GET /api/v1/analytics/{daily,diurnal}/` | daily mean / hour-of-day mean, per city (`cities`) and per node (`nodes`, `node_list`) |
+| `GET /api/v1/analytics/exceedances/` | WHO exceedance hours per city and day |
+| `GET /api/v1/forecasts/?city=korca&param=pm25` | 72 h forecast with intervals |
+| `GET /api/v1/live/stream/` | Server-Sent Events (measurement / forecast / model) |
+| `POST /api/v1/auth/login/` | staff JWT |
+| `/api/v1/staff/...` | runs, models, training jobs, node health, system status (staff only) |
+
+---
+
+## 10. Tests
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.local.yml exec backend python manage.py test
+```
+
+---
+
+## 11. Troubleshooting
+
+| Symptom | Cause / fix |
+|---|---|
+| Page shows **"The service is starting…"** with `HTTP 502` | nginx cannot reach the backend yet (migrations / demo seed run first, ~30 s). The page opens by itself when the API answers. If it stays: `docker compose logs --tail 50 backend frontend` |
+| Same page with `HTTP 400` | the host you open is missing in `DJANGO_ALLOWED_HOSTS` |
+| Backend: `password authentication failed for user "smartcity_web"` (local demo) | the `db` volume was created earlier with other `POSTGRES_*` values; PostgreSQL applies them only on first start. Reset the demo database: `docker compose -f docker-compose.yml -f docker-compose.local.yml down` then `docker volume rm smartcity-web_pgdata` and start again |
+| Same error on the VM | the role/password in PostgreSQL differs from `.env`: `ALTER ROLE smartcity_web PASSWORD '...'` |
+| Docker Desktop lists a stopped `ingestion-1` in `smartcity-web` | leftover of the previous version (ingestion was bundled then). Remove it: add `--remove-orphans` to `docker compose ... up -d` |
+| Readings stored but not on the map | wait `LIVE_DB_POLL_SECONDS`; `docker compose logs forecast-worker`; on the ingestion side `curl http://<vm>:8000/health/ready/`; is `fix-gateway-id.sql` applied? |
+| Leftover `mqtt-listener` / `mosquitto` containers after upgrading | `docker compose up -d --remove-orphans`, then `docker volume rm smartcity-web_mosquitto-data` |
+
+Useful checks:
+
+```bash
+curl -i http://localhost:8080/api/v1/config/
+```
+
+```bash
+curl http://localhost:8080/health/ready/
+```
+
+## 12. Notes and limits
+* OpenStreetMap's public tile servers have a [usage policy](https://operations.osmfoundation.org/policies/tiles/); for heavy traffic set your own tile server in `config/app.yaml`.
+* Zones are interpolated from the few nodes of each city and fade with distance; nothing is painted farther than `zone_max_distance_m` from a node.
+* Icons are bundled at build time (no runtime download); fonts load from Google Fonts and fall back to system fonts offline.
+* The web application only **reads** sensor tables; all writes go through the ingestion service.
+* nginx resolves the backend through Docker DNS on every request, so redeploying the backend alone never leaves the site answering 502.

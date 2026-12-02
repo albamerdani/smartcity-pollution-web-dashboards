@@ -1,0 +1,76 @@
+# ===================================================================
+# SmartCity Pollution web application — general configuration
+# Mounted read-only into the containers at /app/config. Edit and restart
+# (`docker compose restart backend`) — no rebuild needed.
+# ===================================================================
+
+site:
+  name: Smart City Pollution
+  timezone: Europe/Tirane
+
+# Cities shown on the map and dashboards. `match` lists the spellings that
+# may appear in smart_city_schema.cities.city_name / locations.location_name;
+# nodes without a matching city are assigned to the nearest city centre
+# within `assign_radius_km`.
+cities:
+  - key: tirana
+    name: { sq: Tiranë, en: Tirana }
+    match: [Tirana, Tiranë, Tirane, TIR]
+    center: [41.3275, 19.8187]
+    zoom: 13
+    zone_radius_m: 4500
+    assign_radius_km: 25
+  - key: elbasan
+    name: { sq: Elbasan, en: Elbasan }
+    match: [Elbasan, ELB]
+    center: [41.1102, 20.0867]
+    zoom: 14
+    zone_radius_m: 3500
+    assign_radius_km: 25
+  - key: korca
+    name: { sq: Korçë, en: Korça }
+    match: [Korça, Korçë, Korca, Korce, KOR]
+    center: [40.6168, 20.7809]
+    zoom: 14
+    zone_radius_m: 3500
+    assign_radius_km: 25
+
+# Node online/delayed/offline rules (age of the newest reading).
+node_status:
+  default_interval_seconds: 300   # read_sensors.py LOOP_SECONDS
+  online_factor: 2                # age <= 2 x interval   -> online
+  delayed_factor: 6               # age <= 6 x interval   -> delayed, else offline
+  validity_minutes: 180           # older readings are never shown as "current"
+
+# Time selector of the map and dashboards. `minutes` is the offset from now.
+# mode=snapshot shows the state at (now - offset); mode=window averages the
+# whole period [now - offset, now].
+time_windows:
+  - { key: now, minutes: 0,     label: { sq: Tani,              en: Now } }
+  - { key: 1h,  minutes: 60,    label: { sq: 1 orë më parë,     en: 1 hour ago } }
+  - { key: 3h,  minutes: 180,   label: { sq: 3 orë më parë,     en: 3 hours ago } }
+  - { key: 6h,  minutes: 360,   label: { sq: 6 orë më parë,     en: 6 hours ago } }
+  - { key: 12h, minutes: 720,   label: { sq: 12 orë më parë,    en: 12 hours ago } }
+  - { key: 1d,  minutes: 1440,  label: { sq: 1 ditë më parë,    en: 1 day ago } }
+  - { key: 2d,  minutes: 2880,  label: { sq: 2 ditë më parë,    en: 2 days ago } }
+  - { key: 3d,  minutes: 4320,  label: { sq: 3 ditë më parë,    en: 3 days ago } }
+  - { key: 1w,  minutes: 10080, label: { sq: Java e fundit,     en: Last week } }
+  - { key: 2w,  minutes: 20160, label: { sq: 2 javët e fundit,  en: Last 2 weeks } }
+  - { key: 1m,  minutes: 43200, label: { sq: Muaji i fundit,    en: Last month } }
+
+# Forecast lead times offered on the map (hours ahead of the newest data).
+forecast_horizons: [1, 3, 6, 12, 24, 48, 72]
+
+map:
+  # OpenStreetMap standard tiles — free and open (© OpenStreetMap contributors).
+  # Please respect https://operations.osmfoundation.org/policies/tiles/
+  # For heavy traffic run your own tile server and change the URL here.
+  tile_url: https://tile.openstreetmap.org/{z}/{x}/{y}.png
+  attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors'
+  max_zoom: 18
+  # Coloured zones: square cells of this size inside each city's zone radius,
+  # value interpolated from the city's nodes (inverse distance weighting).
+  zone_cell_m: 450
+  idw_power: 2
+  # Cells farther than this from every node are not painted.
+  zone_max_distance_m: 3500

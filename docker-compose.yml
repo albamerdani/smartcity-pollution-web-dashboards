@@ -1,42 +1,87 @@
+# ===================================================================
+# SmartCity Pollution — web application stack (VM / production)
+#
+#   frontend        nginx: Vue SPA + reverse proxy for /api      :APP_PORT
+#   backend         Django 6.1 REST API (ASGI/uvicorn, SSE live stream)
+#   forecast-worker polls the database for new readings -> live map (SSE),
+#                   real-time ML forecasts + training jobs
+#   redis           live pub/sub bus + API cache
+#
+# Separate repositories, started BEFORE this stack:
+#   * PostgreSQL 16 + TimescaleDB on the VM (POSTGRES_HOST)
+#   * smartcity-pollution-ingestion (writes smart_city_schema; this app only reads it)
+#   * smart-city-pollution-raspberrypi on the Pis (HTTP POST to the ingestion service)
+#
+#   cp .env.example .env && docker compose up -d --build
+#
+# Local demo without the VM (own database, demo history, reading simulator):
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up --build
+# ===================================================================
+name: smartcity-web
+
+x-backend: &backend
+  image: ${IMAGE_BACKEND:-smartcity/web-backend}:${IMAGE_TAG:-latest}
+  build:
+    context: .
+    dockerfile: backend/Dockerfile
+  env_file: .env
+  environment:
+    REDIS_URL: redis://redis:6379/0
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  volumes:
+    - ./config:/app/config:ro
+    - ml-artifacts:/app/ml_forecast/artifacts
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "5" }
+
 services:
-  api:
-    build: {context: ., dockerfile: backend/Dockerfile}
-    env_file: .env
+  frontend:
+    image: ${IMAGE_FRONTEND:-smartcity/web-frontend}:${IMAGE_TAG:-latest}
+    build: ./frontend
     environment:
-      MODEL_ROOT: /ml_forecast
-      POSTGRES_HOST: ${POSTGRES_HOST:-host.docker.internal}
-    extra_hosts: ["host.docker.internal:host-gateway"]
+      BACKEND_UPSTREAM: backend:8000
+    volumes:
+      - ./config/nginx/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+    ports:
+      - "${APP_BIND_ADDRESS:-0.0.0.0}:${APP_PORT:-8080}:80"
+    depends_on:
+      backend:
+        condition: service_healthy
     restart: unless-stopped
-    depends_on: [redis]
-  mqtt-listener:
-    build: {context: ., dockerfile: backend/Dockerfile}
-    command: ["python","manage.py","mqtt_listener"]
-    env_file: .env
-    environment: {MODEL_ROOT: /ml_forecast}
-    depends_on: [redis, mosquitto]
-    restart: unless-stopped
+
+  backend:
+    <<: *backend
+    command: ["web"]
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      RUN_MIGRATIONS: "true"
+    depends_on:
+      redis:
+        condition: service_healthy
+
   forecast-worker:
-    build: {context: ., dockerfile: backend/Dockerfile}
-    command: ["python","manage.py","forecast_worker"]
-    env_file: .env
-    environment: {MODEL_ROOT: /ml_forecast}
-    depends_on: [redis]
-    restart: unless-stopped
+    <<: *backend
+    command: ["forecast_worker"]
+    healthcheck:
+      disable: true
+    depends_on:
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_started
+
   redis:
-    image: redis:7-alpine
-    command: ["redis-server","--save","60","1","--appendonly","yes"]
-    volumes: [redis_data:/data]
+    image: redis:7.4-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     restart: unless-stopped
-  mosquitto:
-    image: eclipse-mosquitto:2
-    volumes: ["./config/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro", "mqtt_data:/mosquitto/data"]
-    ports: ["${MQTT_BIND_IP:-127.0.0.1}:1883:1883"]
-    restart: unless-stopped
-  web:
-    build: {context: ./frontend, dockerfile: Dockerfile.prod}
-    ports: ["${WEB_BIND_IP:-0.0.0.0}:${WEB_PORT:-8080}:80"]
-    depends_on: [api]
-    restart: unless-stopped
+
 volumes:
-  redis_data: {}
-  mqtt_data: {}
+  ml-artifacts:

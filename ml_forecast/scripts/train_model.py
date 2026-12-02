@@ -1,60 +1,63 @@
 #!/usr/bin/env python3
-"""Train, validate, backtest, and serialize the environmental forecast model."""
+"""Train a new model version and (optionally) activate it.
 
+  # bootstrap model from the bundled hourly dataset
+  python scripts/train_model.py --source hourly-csv --label bootstrap
+  # retrain from the last 120 days in PostgreSQL
+  python scripts/train_model.py --source db --days 120
+  # retrain from a raw 16-column CSV / XLSX export
+  python scripts/train_model.py --source csv --input readings.csv
+"""
 from __future__ import annotations
 
 import argparse
-import sys
+import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT))
+from _common import DEFAULT_ARTIFACTS, DEFAULT_CONFIG, ML_ROOT, database_connection
 
-from src.data_io import write_csv_safe, write_json
-from src.modeling import train_and_evaluate
-from src.preprocessing import load_config, prepare_data
+from smartcity_ml.data_io import xlsx_to_csv
+from smartcity_ml.db_source import hourly_csv_to_source_frame, load_measurements
+from smartcity_ml.preprocessing import load_config, load_sensor_csv
+from smartcity_ml.registry import ModelRegistry
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument(
-        "--csv",
-        default=str(PROJECT_ROOT / "data" / "processed" / "sensor_readings.csv"),
-    )
-    parser.add_argument(
-        "--config",
-        default=str(PROJECT_ROOT / "config" / "model_config.yaml"),
-    )
-    parser.add_argument(
-        "--artifacts-dir",
-        default=str(PROJECT_ROOT / "artifacts"),
-    )
-    parser.add_argument(
-        "--outputs-dir",
-        default=str(PROJECT_ROOT / "outputs"),
-    )
+    parser.add_argument("--source", choices=["db", "csv", "hourly-csv"], default="db")
+    parser.add_argument("--input", help="CSV/XLSX for --source csv, hourly CSV for --source hourly-csv")
+    parser.add_argument("--days", type=int, default=180, help="History window for --source db")
+    parser.add_argument("--schema", default="smart_city_schema")
+    parser.add_argument("--label", default=None)
+    parser.add_argument("--config", default=str(DEFAULT_CONFIG))
+    parser.add_argument("--artifacts-dir", default=str(DEFAULT_ARTIFACTS))
+    parser.add_argument("--no-activate", action="store_true")
     args = parser.parse_args()
+
     config = load_config(args.config)
-    prepared = prepare_data(args.csv, config)
-
-    outputs_dir = Path(args.outputs_dir)
-    outputs_dir.mkdir(parents=True, exist_ok=True)
-    write_json(outputs_dir / "data_quality_summary.json", prepared.quality_summary)
-    write_csv_safe(prepared.invalid_counts, outputs_dir / "invalid_measurements.csv", index=False)
-    write_csv_safe(prepared.sensor_metadata, outputs_dir / "sensor_metadata.csv", index=False)
-    write_csv_safe(prepared.sensor_coverage, outputs_dir / "sensor_coverage.csv", index=False)
-    prepared.hourly.to_csv(PROJECT_ROOT / "data" / "processed" / "sensor_hourly_clean.csv", index=False)
-
-    result = train_and_evaluate(
-        prepared=prepared,
-        config=config,
-        processed_csv_path=args.csv,
-        artifacts_dir=args.artifacts_dir,
-        outputs_dir=args.outputs_dir,
-    )
-    print(f"Model bundle: {result.bundle_path}")
-    print(f"Forecast: {result.forecast_path}")
-    print(f"Metrics: {result.metrics_path}")
+    if args.source == "hourly-csv":
+        frame = hourly_csv_to_source_frame(args.input or ML_ROOT / "data" / "sensor_hourly_clean.csv", config)
+    elif args.source == "csv":
+        if not args.input:
+            parser.error("--input is required for --source csv")
+        path = Path(args.input)
+        if path.suffix.lower() == ".xlsx":
+            with tempfile.TemporaryDirectory() as tmp:
+                csv_path = Path(tmp) / "readings.csv"
+                xlsx_to_csv(path, csv_path, expected_columns=int(config["data"]["expected_columns"]),
+                            expected_header=config["data"]["source_columns"])
+                frame = load_sensor_csv(csv_path, config)
+        else:
+            frame = load_sensor_csv(path, config)
+    else:
+        since = datetime.now(timezone.utc) - timedelta(days=args.days)
+        with database_connection() as conn:
+            frame = load_measurements(conn, config, since=since, schema=args.schema)
+    print(f"Training on {len(frame):,} readings from {frame['indoor_lora_dev_eui'].nunique()} sensors")
+    registry = ModelRegistry(args.artifacts_dir)
+    version = registry.train(frame, config, label=args.label or args.source, activate=not args.no_activate)
+    print(f"Model version {version} written{'' if args.no_activate else ' and activated'}")
 
 
 if __name__ == "__main__":

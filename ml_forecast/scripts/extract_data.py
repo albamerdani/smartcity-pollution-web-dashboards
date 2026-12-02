@@ -7,11 +7,10 @@ import argparse
 import sys
 from pathlib import Path
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT))
+from _common import DEFAULT_CONFIG, ML_ROOT as PROJECT_ROOT
 
-from src.data_io import write_json, xlsx_to_csv
-from src.preprocessing import load_config
+from smartcity_ml.data_io import write_json, xlsx_to_csv
+from smartcity_ml.preprocessing import load_config
 
 
 def main() -> None:
@@ -29,7 +28,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--config",
-        default=str(PROJECT_ROOT / "config" / "model_config.yaml"),
+        default=str(DEFAULT_CONFIG),
         help="Schema and modeling configuration",
     )
     args = parser.parse_args()

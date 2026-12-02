@@ -1,5 +1,5 @@
 /* ============================================================
-   GLOBUS TRAVEL — SPACING, RADII, SHADOWS, LAYOUT
+   SMART CITY POLLUTION — SPACING, RADII, SHADOWS, LAYOUT
    ============================================================ */
 
 :root {
@@ -37,7 +37,7 @@
   --shadow-card: 0 4px 16px rgba(10, 13, 18, 0.06);
   --shadow-md: 0 8px 24px rgba(10, 13, 18, 0.08);
   --shadow-lg: 0 16px 40px rgba(10, 13, 18, 0.12);
-  --shadow-focus: 0 0 0 3px rgba(177, 50, 47, 0.18);
+  --shadow-focus: 0 0 0 3px rgba(19, 135, 96, 0.22);
 
   /* Layout */
   --container-max: 1312px;   /* content max width (1440 - 64*2 gutters) */
